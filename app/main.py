@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 import psycopg
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -11,7 +11,8 @@ from app.fees import calculate_fee
 
 MIN_AMOUNT = Decimal("10")
 MAX_AMOUNT = Decimal("1000")
-MAX_ID = 2**63 - 1  # largest value a BIGINT column can hold
+MAX_ID = 2**31 - 1  # largest value a BIGINT column can hold
+VALID_STATUSES = {"PENDING", "PAID", "FAILED", "CANCELLED"}
 
 app = FastAPI(title="Wiremit Transfers Service")
 
@@ -105,3 +106,75 @@ def create_transfer(body: TransferCreate):
         ).fetchone()
 
     return transfer_json(row)
+
+
+@app.get("/transfers/{transfer_id}")
+def get_transfer(transfer_id: int = Path(gt=0, le=MAX_ID)):
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM transfers WHERE id = %s", (transfer_id,)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="transfer not found")
+    return transfer_json(row)
+
+
+@app.patch("/transfers/{transfer_id}/cancel")
+def cancel_transfer(transfer_id: int = Path(gt=0, le=MAX_ID)):
+    with get_connection() as conn:
+        # One atomic statement: the status check and the update happen together,
+        # so two simultaneous cancels (or a cancel racing a payment) cannot both win.
+        row = conn.execute(
+            """
+            UPDATE transfers
+            SET status = 'CANCELLED'
+            WHERE id = %s AND status = 'PENDING'
+            RETURNING *
+            """,
+            (transfer_id,),
+        ).fetchone()
+
+        if row is None:
+            # Nothing was updated: either it doesn't exist (404) or it isn't PENDING (409)
+            existing = conn.execute(
+                "SELECT status FROM transfers WHERE id = %s", (transfer_id,)
+            ).fetchone()
+            if existing is None:
+                raise HTTPException(status_code=404, detail="transfer not found")
+            raise HTTPException(
+                status_code=409,
+                detail=f"only PENDING transfers can be cancelled; this one is {existing['status']}",
+            )
+    return transfer_json(row)
+
+
+@app.get("/customers/{customer_id}/transfers")
+def list_customer_transfers(
+    customer_id: int = Path(gt=0, le=MAX_ID),
+    status: str | None = Query(default=None),
+):
+    if status is not None:
+        status = status.upper()
+        if status not in VALID_STATUSES:
+            raise HTTPException(
+                status_code=400,
+                detail="status must be one of PENDING, PAID, FAILED, CANCELLED",
+            )
+
+    with get_connection() as conn:
+        customer = conn.execute(
+            "SELECT id FROM customers WHERE id = %s", (customer_id,)
+        ).fetchone()
+        if customer is None:
+            raise HTTPException(status_code=404, detail="customer not found")
+
+        rows = conn.execute(
+            """
+            SELECT * FROM transfers
+            WHERE customer_id = %(cid)s
+              AND (%(status)s::text IS NULL OR status = %(status)s)
+            ORDER BY created_at DESC, id DESC
+            """,
+            {"cid": customer_id, "status": status},
+        ).fetchall()
+    return [transfer_json(r) for r in rows]
